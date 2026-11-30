@@ -1,4 +1,5 @@
 import { terminalApi, terminalStatus, connectAutomaticTerminal, isLocalTerminalProofError } from "./terminal-client.js";
+import { onTabletResume } from "./tablet-resume.js";
 
 const sequences = new Map();
 const offline = snapshot => ["offline", "connection_unavailable"].includes(snapshot?.status);
@@ -6,12 +7,13 @@ const canReconnect = snapshot => offline(snapshot) && snapshot.reconnectEligible
 const connectionBlocked = snapshot => ["revoked", "unpaired", "permission_required", "permission_denied"].includes(snapshot?.status) ||
   (offline(snapshot) && !canReconnect(snapshot));
 const accessDenied = error => [401, 403, 409].includes(error?.status) && !isLocalTerminalProofError(error);
-export function createSurfacePresenceClient({ status = terminalStatus, request = terminalApi, reconnect = options => connectAutomaticTerminal(options), schedule = setTimeout, cancel = clearTimeout, heartbeatMs = 30000, nextSequence = id => { const value = (sequences.get(id) || 0) + 1; sequences.set(id, value); return value; }, onState = () => {} } = {}) {
+export function createSurfacePresenceClient({ status = terminalStatus, request = terminalApi, reconnect = options => connectAutomaticTerminal(options), schedule = setTimeout, cancel = clearTimeout, subscribeWake = onTabletResume, heartbeatMs = 30000, nextSequence = id => { const value = (sequences.get(id) || 0) + 1; sequences.set(id, value); return value; }, onState = () => {} } = {}) {
   let scope = null, running = false, generation = 0, timer = null, pending = null, interval = heartbeatMs, closing = null, retry = 0, explicitlySignedOut = false;
   const verified = new Map(), retryDelays = [5000, 10000, 30000, 60000], scopeKey = selected => `${selected?.businessId}:${selected?.restaurantId}`;
   const sameScope = (context, selected) => context?.principalKind === "terminal" && context.businessId === selected?.businessId && context.restaurantId === selected?.restaurantId && Boolean(context.terminalId);
   function clearTimer() { if (timer !== null) cancel(timer); timer = null; }
-  function stop() { running = false; generation++; clearTimer(); pending?.controller.abort(); }
+  let removeWake = null;
+  function stop() { running = false; generation++; clearTimer(); removeWake?.(); removeWake = null; pending?.controller.abort(); }
   function plan(expected, delay = interval) { if (running && expected === generation) { clearTimer(); timer = schedule(() => { timer = null; void tick(); }, delay); } }
   async function recover(expected, selected, snapshot) {
     const known = verified.get(scopeKey(selected));
@@ -51,6 +53,7 @@ export function createSurfacePresenceClient({ status = terminalStatus, request =
   }
   async function tick() {
     if (!running || pending) return;
+    clearTimer();
     const expected = generation, selected = scope, snapshot = status();
     if (snapshot?.status !== "ready" || !sameScope(snapshot.context, selected)) { onState({ state: "not_reporting" }); if(connectionBlocked(snapshot)){stop();return;}return recover(expected,selected,snapshot); }
     const context = snapshot.context, controller = new AbortController(), attempt = { controller, promise: null }; pending = attempt;
@@ -78,6 +81,7 @@ export function createSurfacePresenceClient({ status = terminalStatus, request =
     stop(); scope = selected?.businessId && selected?.restaurantId ? { businessId: selected.businessId, restaurantId: selected.restaurantId } : null;
     if (!scope || explicitlySignedOut) return;
     running = true; interval = heartbeatMs; closing = null;const expected=generation;
+    removeWake = subscribeWake(tick);
     if(pending?.promise)void pending.promise.finally(()=>{if(running&&expected===generation)void tick();}).catch(()=>{});else void tick();
   }
   function signedOut(){if(closing)return closing;closing=sendSignOut();return closing;}

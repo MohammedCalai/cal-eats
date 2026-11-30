@@ -1,5 +1,6 @@
 const BACKOFF = [5000, 10000, 30000, 60000];
 const denied = new Set(["TERMINAL_REVOKED", "TABLET_REVOKED", "TABLET_NOT_ENROLLED", "TERMINAL_NOT_PAIRED", "TERMINAL_LOCAL_INVALID", "TABLET_SESSION_RESPONSE_INVALID"]);
+const blocked = new Set(["revoked", "unpaired", "not_installed", "permission_required", "permission_denied"]);
 const sameIdentity = (expected, result) => expected?.principalKind === "terminal" && result?.principalKind === "terminal" && result.terminalId === expected.terminalId && result.businessId === expected.businessId && result.restaurantId === expected.restaurantId && result.user?.role === "restaurant" && result.user.id === expected.user?.id;
 const sameTerminal = (snapshot, result) => snapshot?.status === "ready" && snapshot.paired === true && sameIdentity(snapshot.context, result);
 const isCalaiOnly = context => context?.restaurantId === null && context.products?.calai?.active === true && context.products?.["cal-eats"]?.active === false;
@@ -9,12 +10,13 @@ const recoverableCalai = (snapshot, terminal) => terminal && snapshot?.terminalI
 // every terminal identity still comes from the signed native companion.
 export function createBusinessBootstrap({ readHuman, connectTerminal, readTerminal, terminalStatus, canDiscover = () => false, preferTerminalForUser = () => false, setPrincipal = () => {}, onSession = () => {}, onLoading = () => {}, onTerminal = () => {}, onSignOut = () => {}, schedule = setTimeout, cancel = clearTimeout }) {
   let generation = 0, pending = null, timer = null, retry = 0, signedOut = false, lastUser = null, verifiedCalai = null;
+  let scheduledRetry = null;
   const current = expected => expected === generation;
   function publishHuman(human) {
     setPrincipal("human");
     onSession({ user: human?.user ?? null, principalKind: "human" });
   }
-  function clearTimer() { if (timer !== null) cancel(timer); timer = null; }
+  function clearTimer() { if (timer !== null) cancel(timer); timer = null; scheduledRetry = null; }
   function stop() { generation++; clearTimer(); pending?.controller.abort(); retry = 0; verifiedCalai = null; }
   function signOut() { signedOut = true; try { onSignOut(); } finally { stop(); } }
   function retryLater(expected, error, recovery = null) {
@@ -23,15 +25,22 @@ export function createBusinessBootstrap({ readHuman, connectTerminal, readTermin
     const managedRetry = snapshot?.status === "managed_setup" && snapshot.permission === "granted";
     if (!current(expected) || signedOut || denied.has(error?.code)) return;
     if (recovery) {
-      if (verifiedCalai !== recovery || !recoverableCalai(snapshot, recovery) || retry >= BACKOFF.length) return;
-    } else if ((snapshot?.paired !== true && !managedRetry && (!startupRetry || retry >= BACKOFF.length)) || ["revoked", "unpaired", "not_installed", "permission_required", "permission_denied"].includes(snapshot?.status) || [401, 403].includes(error?.status)) return;
+      if (verifiedCalai !== recovery || !recoverableCalai(snapshot, recovery)) return;
+    } else if ((snapshot?.paired !== true && !managedRetry && !startupRetry) || blocked.has(snapshot?.status) || [401, 403].includes(error?.status)) return;
     const delay = BACKOFF[Math.min(retry++, BACKOFF.length - 1)];
-    clearTimer(); timer = schedule(() => {
-      timer = null;
-      if (current(expected) && !pending && (!startupRetry || terminalStatus()?.startupRetryEligible === true) &&
-          (!managedRetry || terminalStatus()?.status === "managed_setup" && terminalStatus()?.permission === "granted") &&
-          (!recovery || recoverableCalai(terminalStatus(), recovery))) void run(expected, { recovery });
-    }, delay);
+    clearTimer();
+    function retryConnection() {
+      if (scheduledRetry !== retryConnection || pending) return;
+      clearTimer();
+      const latest = terminalStatus();
+      if (signedOut || !current(expected) || blocked.has(latest?.status)) return;
+      if (startupRetry && !latest?.startupRetryEligible) return;
+      if (managedRetry && (latest?.status !== "managed_setup" || latest.permission !== "granted")) return;
+      if (recovery && !recoverableCalai(latest, recovery)) return;
+      void run(expected, { recovery });
+    }
+    scheduledRetry = retryConnection;
+    timer = schedule(retryConnection, delay);
   }
   function observeTerminal(snapshot) {
     if (signedOut || pending || timer !== null || !recoverableCalai(snapshot, verifiedCalai)) return;
@@ -144,5 +153,5 @@ export function createBusinessBootstrap({ readHuman, connectTerminal, readTermin
     })();
     return attempt.promise;
   }
-  return { refresh, connectFromInteraction, observeTerminal, observeManagedSetup, signOut, stop, isSuspended: () => signedOut };
+  return { refresh, connectFromInteraction, observeTerminal, observeManagedSetup, wake: () => scheduledRetry?.(), signOut, stop, isSuspended: () => signedOut };
 }

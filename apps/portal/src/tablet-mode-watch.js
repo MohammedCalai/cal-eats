@@ -1,4 +1,5 @@
 import { calaiTabletAssignment } from "./calai-tablet-startup.js";
+import { onTabletResume } from "./tablet-resume.js";
 
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 export const nativeOrigin = "https://calai.info";
@@ -21,25 +22,44 @@ async function waitForSave(ticket, signal) {
 }
 // Keep a single same-origin wait outside the Windows signing process. The
 // response carries no settings and only wakes the next authenticated read.
-export function startTabletModeWatch({ read, observed, wait = waitForSave, schedule = setTimeout, cancel = clearTimeout }) {
+export function startTabletModeWatch({ read, observed, wait = waitForSave, schedule = setTimeout, cancel = clearTimeout, subscribeWake = onTabletResume }) {
   const controller = new AbortController(), {signal} = controller;
-  let retry, failures = 0;
+  let retry, waiting, active = false, refreshNeeded = false, failures = 0;
   async function check() {
+    if (signal.aborted || active) return;
+    active = true;
+    refreshNeeded = false;
     try {
       const {ticket,tabletConfiguration} = await read(signal);
-      if (signal.aborted) return;
+      if (signal.aborted || refreshNeeded) return;
       if (!sameConfiguration(tabletConfiguration,tabletConfiguration) || !/^[A-Za-z0-9_-]{43}$/.test(ticket))
         throw Error("Invalid tablet settings.");
       await observed(tabletConfiguration,signal);
-      if (signal.aborted) return;
-      const timeout = AbortSignal.timeout(55000);
-      await wait(ticket,AbortSignal.any([signal,timeout]));
+      if (signal.aborted || refreshNeeded) return;
+      waiting = new AbortController();
+      await wait(ticket,AbortSignal.any([signal,waiting.signal,AbortSignal.timeout(55000)]));
       failures = 0;
-    } catch { failures++; }
-    if (!signal.aborted) retry = schedule(check, failures ? Math.min(30000, 1000 * 2 ** Math.min(5,failures-1)) : 0);
+    } catch { if (!refreshNeeded) failures++; }
+    finally {
+      waiting = null;
+      active = false;
+      if (!signal.aborted) retry = schedule(check, refreshNeeded || !failures ? 0 : Math.min(30000, 1000 * 2 ** Math.min(5,failures-1)));
+    }
   }
+  const removeWake = subscribeWake(() => {
+    if (signal.aborted) return;
+    if (active) {
+      refreshNeeded = true;
+      // Only cancel the anonymous wait. A signed read or acknowledgement
+      // must settle before starting the next read for this device.
+      waiting?.abort();
+    } else {
+      cancel(retry);
+      void check();
+    }
+  });
   void check();
-  return () => { controller.abort(); cancel(retry); };
+  return () => { removeWake(); controller.abort(); cancel(retry); };
 }
 export function readMode(request,businessId,signal) {
   return request(`/api/business/accounts/${businessId}/surface/heartbeat`,{method:"POST",signal,body:JSON.stringify({state:"watch_configuration"})});

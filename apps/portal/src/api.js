@@ -12,7 +12,10 @@ export class ApiError extends Error {
 
 export async function api(path, options = {}) {
   const operational=/^\/api\/restaurant\/orders\/[^/]+\/(?:status|preparation)$/.test(path)||/^\/api\/restaurant\/restaurants\/[^/]+\/printers\/[^/]+\/(?:test-receipt|reprints|jobs\/[^/]+\/check)$/.test(path)||/^\/api\/business\/accounts\/[^/]+\/surface\/heartbeat$/.test(path);
-  if(!options.humanSession&&(businessApiPrincipal==='terminal'||operational)&&terminalCanRequest(path,options.method??'GET'))return terminalApi(path,options);
+  // A disconnected tablet must never substitute an unrelated browser cookie
+  // while selecting its restaurant or workspace.
+  if (!options.humanSession && (businessApiPrincipal === 'terminal' ||
+      operational && terminalCanRequest(path, options.method ?? 'GET'))) return terminalApi(path, options);
   const headers = new Headers(options.headers || {});
   if (options.body && !headers.has("Content-Type")) headers.set("Content-Type", "application/json");
   const {humanSession,...requestOptions}=options;

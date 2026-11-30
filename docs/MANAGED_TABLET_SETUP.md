@@ -20,3 +20,17 @@ The Cal-Eats installer runs as SYSTEM. It checks the Windows BIOS serial and Ent
 4. To stop new managed setup activity, disable the feature flag. An already registered tablet continues to use the established signed Cal-Eats connection. A still-assigned Intune script can run even after the Cal-Eats feature has been disabled. Review and, if needed, unassign only that dedicated script in Intune. Use the existing tablet revocation and physical handoff process for a registered tablet.
 
 Managed setup applies app choices inside the existing business workspace. Windows startup, native Calai deployment and the shared printer continue through their existing setup.
+
+## Connection recovery on an existing Surface
+
+The workspace checks its current signed assignment when connectivity returns or a suspended page becomes visible. A known tablet waiting for its local connection tries again after 5, 10 and 30 seconds, then every minute. Reading a saved setting, receiving an Intune check-in and opening the selected workspace are distinct events. Use the current revision’s signed application receipt to verify the last step.
+
+New installations give the existing Windows connection task a five-minute recovery trigger alongside its boot trigger. Windows ignores a trigger while that task is already running. For planned maintenance, disable the connection task before stopping it. The device continues to require a valid registration for every authorised session.
+
+To upgrade the schedule on an already paired Surface, use the current public **connection installer** from the administrator’s tablet details, and the serial and registered terminal ID for that specific device. From an approved administrator maintenance session, run the downloaded installer with these options.
+
+```powershell
+.\CalEats-Tablet-Setup.ps1 -UpdateConnectionScheduleOnly -TargetSerial '<tablet serial>' -ExpectedTerminalId '<registered terminal ID>'
+```
+
+The update validates the protected task, its existing installation and the paired identity. It adds a trigger in place. A running broker continues running. If the broker is stopped with its recorded failure exit code 1, the update starts that same task. A disabled task, an intentional stop or a different device requires operator review. After Windows confirms the change, verify a fresh signed contact and a current workspace receipt on the selected Surface. Reapplying the update checks the existing trigger.
