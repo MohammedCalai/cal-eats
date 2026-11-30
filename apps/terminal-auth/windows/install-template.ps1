@@ -1,5 +1,5 @@
 [CmdletBinding()]
-param([string]$NodePath='',[string]$DeviceName='Restaurant tablet',[string]$EnrolmentPath='',[string]$TargetSerial='',[switch]$ForgetRegistration)
+param([string]$NodePath='',[string]$DeviceName='Restaurant tablet',[string]$EnrolmentPath='',[string]$TargetSerial='',[switch]$ForgetRegistration,[switch]$UpdateConnectionScheduleOnly,[guid]$ExpectedTerminalId=[guid]::Empty)
 $ErrorActionPreference='Stop'
 if (-not [Environment]::Is64BitProcess) { throw 'Use 64-bit Windows PowerShell.' }
 $TerminalIdentity=[Security.Principal.WindowsIdentity]::GetCurrent()
@@ -14,6 +14,41 @@ if ($TerminalExpectedSerial -and ([string](Get-CimInstance Win32_BIOS).SerialNum
 $TerminalEmbeddedEnrolmentBase64='__ENROLMENT_BASE64__'
 $TerminalEmbeddedDeviceNameBase64='__DEVICE_NAME_BASE64__'
 $TerminalManagedSetupBase64='__MANAGED_SETUP_BASE64__'
+if ($UpdateConnectionScheduleOnly) {
+ if (-not $TerminalExpectedSerial -or $ExpectedTerminalId -eq [guid]::Empty -or $TerminalManagedSetupBase64 -or $TerminalEmbeddedEnrolmentBase64 -or $EnrolmentPath -or $ForgetRegistration -or $NodePath) {
+  throw 'A schedule update requires the existing tablet serial and terminal ID, with no setup or reset.'
+ }
+} elseif ($ExpectedTerminalId -ne [guid]::Empty) { throw 'Use the schedule update option with an expected terminal ID.' }
+function New-TerminalRecoveryTrigger {
+ $Trigger=New-ScheduledTaskTrigger -Once -At ((Get-Date).AddMinutes(5)) -RepetitionInterval (New-TimeSpan -Minutes 5)
+ $Trigger.Id='CalEatsBrokerRecovery'
+ $Trigger.Repetition.StopAtDurationEnd=$false
+ return $Trigger
+}
+function Test-TerminalRecoveryTrigger($Triggers) {
+ $MatchesId=@($Triggers | Where-Object { $_.Id -ceq 'CalEatsBrokerRecovery' })
+ if ($MatchesId.Count -eq 0) { return $false }
+ $Starts=[DateTimeOffset]::MinValue
+ if ($MatchesId.Count -ne 1 -or $MatchesId[0].CimClass.CimClassName -ne 'MSFT_TaskTimeTrigger' -or -not $MatchesId[0].Enabled -or
+     -not [DateTimeOffset]::TryParse($MatchesId[0].StartBoundary,[ref]$Starts) -or $Starts -gt [DateTimeOffset]::UtcNow.AddMinutes(6) -or
+     $MatchesId[0].EndBoundary -or $MatchesId[0].Repetition.Interval -ne 'PT5M' -or $MatchesId[0].Repetition.Duration) {
+  throw 'The existing tablet recovery schedule was customised. Check it before updating.'
+ }
+ return $true
+}
+function Add-TerminalRecoverySchedule($Task) {
+ if ($Task.State -eq 'Disabled' -or -not $Task.Settings.Enabled -or $Task.Settings.MultipleInstances -ne 'IgnoreNew') {
+  throw 'The existing connection task is disabled or its single-instance setting changed.'
+ }
+ if (Test-TerminalRecoveryTrigger $Task.Triggers) { return }
+ if (@($Task.Triggers | Where-Object { $_.Enabled -and $_.CimClass.CimClassName -eq 'MSFT_TaskBootTrigger' }).Count -eq 0) {
+  throw 'The protected connection task has a different startup schedule. Check it before updating.'
+ }
+ $Triggers=@($Task.Triggers) + @(New-TerminalRecoveryTrigger)
+ Set-ScheduledTask -TaskName $TerminalTaskName -TaskPath '\' -Trigger $Triggers -ErrorAction Stop | Out-Null
+ $Confirmed=Get-ScheduledTask -TaskName $TerminalTaskName -TaskPath '\' -ErrorAction Stop
+ if (-not (Test-TerminalRecoveryTrigger $Confirmed.Triggers)) { throw 'Windows did not confirm the tablet recovery schedule.' }
+}
 function ConvertFrom-TerminalSetupData([string]$Encoded) {
  if ([string]::IsNullOrEmpty($Encoded) -or $Encoded.Length -gt 16384 -or $Encoded -notmatch '\A(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?\z') { throw 'Embedded tablet setup data is invalid.' }
  try {
@@ -322,13 +357,26 @@ if ($ExistingTask) {
  $ExistingEntry=Join-Path $ExistingRelease 'src\index.js'
  $ExistingArguments='"'+$ExistingEntry+'" --config "'+$TerminalConfig+'"'
  if (([IO.Path]::GetFileName($ExistingNode)) -ine 'node.exe' -or $ExistingTask.Actions[0].Arguments -ine $ExistingArguments -or $ExistingTask.Actions[0].WorkingDirectory -ine $ExistingRelease) { throw 'Another program owns the tablet task name.' }
- if ($TerminalManagedSetup) {
+ if ($TerminalManagedSetup -or $UpdateConnectionScheduleOnly) {
   if ((Split-Path -Parent $ExistingRelease) -ine (Join-Path $TerminalRoot 'releases') -or
       (Split-Path -Leaf $ExistingRelease) -cnotmatch '\A[0-9a-f]{64}\z' -or $ExistingTask.Principal.LogonType -ne 'ServiceAccount') {
    throw 'The existing tablet task does not use the protected release layout.'
   }
-  if ($ExistingTask.State -eq 'Disabled') { throw 'The existing protected tablet task is disabled.' }
  }
+ if ($ExistingTask.State -eq 'Disabled') { throw 'The existing protected tablet task is disabled.' }
+}
+if ($UpdateConnectionScheduleOnly) {
+ if (-not $ExistingTask -or $ExistingTask.State -notin @('Running','Ready') -or -not (Test-Path -LiteralPath $TerminalConfig -PathType Leaf) -or -not (Test-Path -LiteralPath $IdentityPath -PathType Leaf)) { throw 'The registered connection task and identity are required.' }
+ $Identity=Get-Content -LiteralPath $IdentityPath -Raw | ConvertFrom-Json -ErrorAction Stop
+ if ($Identity.schemaVersion -ne 1 -or $Identity.product -cne 'calai-business-terminal' -or $Identity.paired -isnot [bool] -or -not $Identity.paired -or $Identity.terminalId -cne $ExpectedTerminalId.ToString('D')) { throw 'The existing paired identity does not match the selected tablet.' }
+ if ($ExistingTask.State -eq 'Ready') {
+  $RunInfo=Get-ScheduledTaskInfo -TaskName $TerminalTaskName -TaskPath '\' -ErrorAction Stop
+  if ($RunInfo.LastTaskResult -ne 1) { throw 'The connection task is stopped without the expected broker failure. Check its state before updating.' }
+ }
+ Add-TerminalRecoverySchedule $ExistingTask
+ if ($ExistingTask.State -eq 'Ready') { Start-ScheduledTask -TaskName $TerminalTaskName -TaskPath '\' -ErrorAction Stop }
+ Write-Output 'Windows confirmed the existing connection task recovery schedule.'
+ return
 }
 # Reviewed application assets are embedded, not loaded as SYSTEM from Downloads.
 $TerminalPayload=[Convert]::FromBase64String('__PAYLOAD_BASE64__')
@@ -446,7 +494,8 @@ try {
   if ($TerminalManagedSetup -and $ExistingTask) {
    Set-ScheduledTask -TaskName $TerminalTaskName -TaskPath '\' -Action $Action | Out-Null
   } else {
-   Register-ScheduledTask -TaskName $TerminalTaskName -TaskPath '\' -Action $Action -Principal $Principal -Trigger (New-ScheduledTaskTrigger -AtStartup) -Settings $Settings -Description 'Protected tablet identity and automatic session broker; no printer queue consumer.' -Force | Out-Null
+   $Triggers=@((New-ScheduledTaskTrigger -AtStartup),(New-TerminalRecoveryTrigger))
+   Register-ScheduledTask -TaskName $TerminalTaskName -TaskPath '\' -Action $Action -Principal $Principal -Trigger $Triggers -Settings $Settings -Description 'Protected tablet identity and automatic session broker; no printer queue consumer.' -Force | Out-Null
   }
  }
  if ($TerminalManagedSetup) {
@@ -457,6 +506,7 @@ try {
   }
   $Evidence=Read-TerminalManagedEvidence $TerminalNode $TerminalEntry $EvidenceArguments
  }
+ if ($TerminalManagedSetup -and $ExistingTask) { Add-TerminalRecoverySchedule $ExistingTask }
  if (-not $ReuseManagedRelease -or $RestartManagedBroker -or $ExistingTask.State -ne 'Running') { Start-ScheduledTask -TaskName $TerminalTaskName -TaskPath '\' | Out-Null }
 } catch {
  if ($ExistingTask -and (-not $ReuseManagedRelease -or $RestartManagedBroker)) {

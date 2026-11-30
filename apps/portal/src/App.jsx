@@ -41,6 +41,7 @@ import { NavLink, Navigate, Outlet, Route, Routes, useLocation, useNavigate, use
 import { api, json, newKey, setBusinessApiPrincipal } from "./api.js";
 import { connectAutomaticTerminal, disconnectLocalTerminal, terminalStatus, terminalApi, recheckLoopbackPermission, clearTabletDiscoveryHint, subscribeTerminalStatus } from "./terminal-client.js";
 import {createBusinessBootstrap} from "./business-bootstrap.js";
+import {onTabletResume} from "./tablet-resume.js";
 import { BusinessWorkspaceProvider, useBusinessWorkspace, BusinessAccountSwitcher, BusinessConnections, NativeCalaiView, ProductStatements, AdminBusinessAccounts, EmbeddedSessionBridge, EmbeddedBusinessBridge, StaffCapabilityControls } from "./UnifiedBusiness.jsx";
 import { businessNavigation, CALAI_WORKSPACE_TOOLS, canUseCalaiWorkspaceTools, operationalTabletFor, businessToolPermissions, canLoadEatsRestaurantWorkspace, dashboardOrderProducts } from "./unified-business-model.js";
 import { endOperationalPresence,resumeOperationalPresenceAfterSignIn } from "./surface-presence-client.js";
@@ -105,7 +106,7 @@ function App() {
   const hostedMessageSound = useRef(embedded.current && new URLSearchParams(window.location.search).get("messageSound") === "host");
   const bootstrap = useRef(null);
   if (!bootstrap.current) bootstrap.current = createBusinessBootstrap({
-    readHuman: options => api("/api/auth/me", { ...options, humanSession: true }),
+    readHuman: ({signal}) => api("/api/auth/me", { signal: AbortSignal.any([signal, AbortSignal.timeout(10000)]), humanSession: true }),
     connectTerminal: connectAutomaticTerminal,
     readTerminal: options => terminalApi("/api/auth/me", options),
     terminalStatus,
@@ -138,6 +139,7 @@ function App() {
   const automaticStartupAllowed = useCallback(() => !bootstrap.current.isSuspended(), []);
   useEffect(() => { void refresh(); return () => bootstrap.current.stop(); }, [refresh]);
   useEffect(() => subscribeTerminalStatus(bootstrap.current.observeTerminal), []);
+  useEffect(() => onTabletResume(bootstrap.current.wake), []);
   useEffect(()=>{const restored=()=>setSession(old=>({...old,terminalRevision:(old.terminalRevision||0)+1}));window.addEventListener("cal-eats-terminal-session-restored",restored);return()=>window.removeEventListener("cal-eats-terminal-session-restored",restored);},[]);
   if (session.loading) return <PageState text="Opening business platform…" />;
   return <SessionContext.Provider value={{ ...session, tabletWindow, refresh, setSession, suspendAutomaticSignIn, automaticStartupAllowed, connectTablet, recheckTablet, observeManagedSetup, automaticSignInSuspended:bootstrap.current.isSuspended(), embedded:embedded.current, hostedMessageSound:hostedMessageSound.current }}><EmbeddedSessionBridge enabled={embedded.current} user={session.user}/><Routes>

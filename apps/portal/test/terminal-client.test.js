@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import { createAutomaticTerminalClient } from "../src/terminal-client.js";
 import { createBusinessBootstrap } from "../src/business-bootstrap.js";
 import { createSurfacePresenceClient } from "../src/surface-presence-client.js";
+import { onTabletResume } from "../src/tablet-resume.js";
+import { api, setBusinessApiPrincipal } from "../src/api.js";
 import { TerminalDevice } from "../../terminal-auth/src/device.js";
 import { startBroker } from "../../terminal-auth/src/broker.js";
 
@@ -22,6 +24,18 @@ function fixture(overrides = {}) {
 }
 
 const refused = () => Promise.reject(new TypeError("Broker is not listening yet"));
+
+test("a disconnected tablet cannot display a browser cookie's workspace during recovery", async t => {
+  const browserRequest = t.mock.method(globalThis, "fetch", async () => response({business:"browser-account"}));
+  setBusinessApiPrincipal("terminal");
+  t.after(() => setBusinessApiPrincipal("human"));
+  for (const path of ["/api/business/context", "/api/restaurant/restaurants"]) {
+    await assert.rejects(api(path), error => error.code === "TERMINAL_SESSION_REQUIRED");
+  }
+  assert.equal(browserRequest.mock.callCount(), 0);
+  assert.deepEqual(await api("/api/auth/me", {humanSession:true}), {business:"browser-account"});
+  assert.equal(browserRequest.mock.callCount(), 1);
+});
 function pollClock() {
   let id = 0;
   const timers = new Map();
@@ -258,21 +272,38 @@ test("an open owner workspace reconnects after delayed managed setup only for it
   assert.equal(connected.length, 1, 'workspace polling must respect explicit logout');
 });
 
-test("actual cold bootstrap bounds retries and cancels them when signed out or browser permission changes", async () => {
+test("a known tablet keeps trying through a prolonged cold start and reconnects as soon as the network returns", async () => {
   const f = fixture(); f.setHint(true);
   const coordinator = bootstrapFixture(f.client);
-  f.queue.push(...Array(5).fill(refused));
+  const browser = new EventTarget(), page = new EventTarget();
+  const remove = onTabletResume(coordinator.controller.wake, browser, page);
+  const delays = [5000, 10000, 30000, ...Array(21).fill(60000)];
+  f.queue.push(...Array(delays.length + 1).fill(refused));
   await coordinator.controller.refresh();
-  for (const delay of [5000, 10000, 30000, 60000]) {
+  for (const delay of delays) {
     const count = coordinator.sessions.length, retry = coordinator.next();
     assert.equal(retry.delay, delay); retry.run();
     await until(() => coordinator.sessions.length > count);
   }
-  assert.equal(f.calls.length, 5);
-  assert.equal(coordinator.timers.size, 0);
+  assert.equal(coordinator.timers.size, 1);
   assert.ok(coordinator.sessions.every(value => value.user === null));
+  const staleTimer = [...coordinator.timers.values()][0], count = f.calls.length;
+  const signed = deferred();
+  f.queue.push(response(bootstrap()), response(session()), () => signed.promise);
+  browser.dispatchEvent(new Event("online"));
+  page.dispatchEvent(new Event("visibilitychange"));
+  staleTimer.run();
+  await until(() => f.calls.length === count + 3);
+  assert.equal(coordinator.sessions.at(-1).user, null);
+  signed.resolve(response(session()));
+  await until(() => coordinator.sessions.at(-1)?.principalKind === "terminal");
+  assert.equal(f.calls.length, count + 3);
+  assert.equal(coordinator.timers.size, 0);
+  remove();
   coordinator.controller.stop();
+});
 
+test("sign-out or revoked browser permission cancels both scheduled and wake-triggered discovery", async () => {
   for (const condition of ["signed-out", "denied"]) {
     const permission = Object.assign(new EventTarget(), { state: "granted" });
     const known = fixture({ permissionQuery: () => permission }); known.setHint(true);
@@ -281,6 +312,7 @@ test("actual cold bootstrap bounds retries and cancels them when signed out or b
     const waiting = boot.next();
     if (condition === "signed-out") boot.controller.signOut();
     else { permission.state = "denied"; permission.dispatchEvent(new Event("change")); }
+    boot.controller.wake();
     waiting.run();
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(known.calls.length, 1);
@@ -294,6 +326,7 @@ test("cold bootstrap never retries ordinary, unknown, prompt or denied browser d
     const f = fixture(); f.setPermission({ state: permission }); f.setHint(hint); f.queue.push(refused);
     const boot = bootstrapFixture(f.client);
     await boot.controller.refresh();
+    boot.controller.wake();
     assert.equal(f.calls.length, calls, permission);
     assert.equal(boot.timers.size, 0, permission);
     assert.equal(f.client.terminalStatus().startupRetryEligible, false, permission);
@@ -314,7 +347,15 @@ test("actual Calai-only terminal automatically recovers signed reads without cha
     await assert.rejects(f.client.terminalApi("/api/business/context"), error => error.code === "TERMINAL_LOCAL_UNAVAILABLE");
     if (condition === "eats-scope") assert.equal(boot.timers.size, 0);
     else {
-      const retry = boot.next(); assert.equal(retry.delay, 5000);
+      let retry = boot.next(); assert.equal(retry.delay, 5000);
+      if (condition === "recover") {
+        for (const delay of [10000, 30000, 60000, 60000]) {
+          f.queue.push(refused);
+          retry.run();
+          await until(() => boot.timers.size > 0);
+          retry = boot.next(); assert.equal(retry.delay, delay);
+        }
+      }
       if (condition === "signed-out") boot.controller.signOut();
       const recovered = condition === "other-business" ? { ...pure, businessId: OTHER } : pure;
       const signed = condition === "other-signed-user" ? { ...pure, user: { ...pure.user, id: OTHER } } : pure;
@@ -347,9 +388,10 @@ test("actual Calai-only terminal automatically recovers signed reads without cha
 test("actual operational presence reconnects the same tablet through fresh broker proof without replaying a failed heartbeat", async () => {
   for (const failure of [refused, response({ code: "TABLET_LOCAL_CSRF_REQUIRED" }, 403), response({ code: "TABLET_WINDOW_PROOF_REQUIRED" }, 403)]) {
     const f = fixture(); await f.ready();
-    const clock = pollClock(), states = [];
+    const clock = pollClock(), states = [], browser = new EventTarget(), page = new EventTarget();
     const client = createSurfacePresenceClient({ status: f.client.terminalStatus, request: f.client.terminalApi,
-      reconnect: f.client.connectAutomaticTerminal, schedule: clock.schedule, cancel: clock.cancel, onState: state => states.push(state) });
+      reconnect: f.client.connectAutomaticTerminal, schedule: clock.schedule, cancel: clock.cancel, onState: state => states.push(state),
+      subscribeWake: wake => onTabletResume(wake,browser,page) });
     const pendingOrders = () => response({ items: [] });
     const heartbeat = () => response({ heartbeatSeconds: 30 });
     f.queue.push(pendingOrders(), heartbeat());
@@ -359,10 +401,11 @@ test("actual operational presence reconnects the same tablet through fresh broke
     clock.next().run();
     await until(() => states.at(-1)?.code);
     assert.equal(f.hint(), true, "A verified, granted connection keeps its discovery hint across a transient failure");
-    const recovery = clock.next(); assert.equal(recovery.delay, 5000);
+    assert.equal([...clock.timers.values()][0].delay, 5000);
     const nextCsrf = "z".repeat(43);
     f.queue.push(response({ ...bootstrap(), csrfToken: nextCsrf }), response(session({ windowProof: NEXT_WINDOW })), pendingOrders(), heartbeat());
-    recovery.run();
+    browser.dispatchEvent(new Event("online"));
+    page.dispatchEvent(new Event("resume"));
     await until(() => states.filter(value => value.state === "reporting").length === 2);
     assert.equal(states.filter(value => value.state === "terminal_restored").length, 1);
     assert.deepEqual(f.calls.slice(6).map(call => new URL(call.url).pathname), ["/v1/bootstrap", "/v1/automatic-session", "/v1/request", "/v1/request"]);
@@ -373,6 +416,9 @@ test("actual operational presence reconnects the same tablet through fresh broke
     const failedHeartbeat = JSON.parse(f.calls[5].options.body).body;
     assert.equal(fresh[1].body.sequence, failedHeartbeat.sequence + 1);
     client.stop();
+    const count = f.calls.length;
+    page.dispatchEvent(new Event("visibilitychange"));
+    assert.equal(f.calls.length,count);
   }
 });
 
