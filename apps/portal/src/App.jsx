@@ -140,6 +140,7 @@ function App() {
   if (session.loading) return <PageState text="Opening business platform…" />;
   return <SessionContext.Provider value={{ ...session, refresh, setSession, suspendAutomaticSignIn, automaticStartupAllowed, connectTablet, recheckTablet, observeManagedSetup, automaticSignInSuspended:bootstrap.current.isSuspended(), embedded:embedded.current, hostedMessageSound:hostedMessageSound.current }}><EmbeddedSessionBridge enabled={embedded.current} user={session.user}/><Routes>
     <Route path="/login" element={<Login />} />
+    <Route path="/login/forgot-password" element={<PasswordRecovery/>} />
     <Route path="/embedded" element={<Navigate to="/owner/connections" replace/>}/>
     <Route path="/admin/login" element={<PlatformAdminLogin user={session.user} onSignedIn={()=>refresh({afterSignIn:true})}/>} />
     <Route element={<RequireSession />}>
@@ -219,6 +220,32 @@ function RequireEatsAccount() {
   </section>;
 }
 
+function PasswordRecovery() {
+  const location=useLocation();
+  const from=new URLSearchParams(location.search).get("from");
+  const back=from==="admin"?"/admin/login":from==="owner"?"/login?as=owner":"/login";
+  const [busy,setBusy]=useState(false),[delivery,setDelivery]=useState(""),[error,setError]=useState("");
+  const sending=useRef(false);
+  async function submit(event){
+    event.preventDefault();
+    if(sending.current)return;
+    const email=new FormData(event.currentTarget).get("email");
+    sending.current=true;setBusy(true);setError("");
+    try{
+      const result=await api("/api/auth/password/forgot",{...json("POST",{email}),humanSession:true});
+      if(result.delivery==="unavailable")setError("We can't send reset emails right now. Please try again later.");
+      else setDelivery(result.delivery);
+    }catch(problem){setError(problem.message);}finally{sending.current=false;setBusy(false);}
+  }
+  return <main className="auth"><section className="auth-card"><Brand/><h1>Reset your Cal-Eats password</h1>
+    {delivery?<p role="status">{delivery==="local_simulation"?"This development environment records reset messages locally.":"If this email belongs to an active Cal-Eats account, check your inbox for a reset link. The link expires in 30 minutes."}</p>:<form onSubmit={submit}>
+      <Field label="Account email" name="email" type="email" required disabled={busy} autoComplete="email"/>
+      {error&&<Alert>{error}</Alert>}<button className="primary" disabled={busy}>{busy?"Requesting link…":"Send reset link"}</button>
+    </form>}
+    <p><NavLink to={back}>Back to sign in</NavLink></p>
+  </section></main>;
+}
+
 function Login() {
   const { user, principalKind, refresh, embedded } = React.useContext(SessionContext), navigate=useNavigate(),location=useLocation();
   const [mode,setMode]=useState(embedded?"calai":"cal-eats"),[error,setError]=useState(""),[busy,setBusy]=useState(false),formRef=useRef(null),inFlight=useRef(false);
@@ -247,6 +274,7 @@ function Login() {
     <form ref={formRef} onSubmit={submit}>
       <Field label={calaiSignIn?"Calai owner email":"Email"} name="email" type="email" required disabled={busy} autoComplete="username"/>
       <Field label={calaiSignIn?"Calai password":"Password"} name="password" type="password" required disabled={busy} autoComplete="current-password"/>
+      {!calaiSignIn&&<NavLink to={ownerSignIn?"/login/forgot-password?from=owner":"/login/forgot-password"}>Forgot password?</NavLink>}
       <button className="primary" disabled={busy}>{busy?"Signing in…":calaiSignIn?"Verify Calai account":"Sign in"}</button>
     </form>
     {ownerSignIn ? <p><NavLink to={user?businessReturnPath(returnTo,user.role):"/login"}>{user?"Back to the tablet workspace":"Back to business sign-in"}</NavLink></p> : <>
