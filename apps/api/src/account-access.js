@@ -1,6 +1,6 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { hashPassword } from "./auth/passwords.js";
-import { requireUser } from "./auth/authorization.js";
+import { requireRole, requireUser } from "./auth/authorization.js";
 import { revokeUserSessions } from "./auth/session-management.js";
 import { withTransaction } from "./db/index.js";
 import { HttpError, exactObject, readJson, sendJson } from "./http.js";
@@ -59,6 +59,7 @@ function issue(db, config, user, purpose, lifetimeMs) {
   db.prepare("INSERT INTO account_access_tokens(id,user_id,purpose,token_hash,expires_at,consumed_at,created_at,issued_email) VALUES(?,?,?,?,?,NULL,?,?)").run(id, user.id, purpose, tokenHash(token), expires, now,user.email);
   if(config.runMode==="local")storeMail(db, { user, purpose, token, origin: config.origin, now });
   else enqueueAccountAccessEmail(db,config,{id,user,purpose,token,expiresAt:expires,now});
+  return now;
 }
 
 function readToken(body) {
@@ -67,12 +68,52 @@ function readToken(body) {
   return token;
 }
 
+// External Calai identities and registered terminals authenticate independently of passwords.
+const localPasswordAccount = "u.account_enabled=1 AND u.principal_kind='human' AND u.password_hash NOT LIKE '!calai-external-only:%'";
+
+export function restaurantPasswordRecovery(db, restaurantId) {
+  const rows = db.prepare(`SELECT u.id,u.email,u.name,m.permission,
+    (${localPasswordAccount} AND u.role='restaurant' AND NOT EXISTS (
+      SELECT 1 FROM business_application_access a WHERE a.user_id=u.id AND a.password_set_at IS NULL
+    )) AS eligible,
+    (SELECT MAX(t.created_at) FROM account_access_tokens t WHERE t.user_id=u.id AND t.purpose='password_reset' AND t.issued_email=u.email COLLATE NOCASE) AS last_requested
+    FROM restaurant_memberships m JOIN users u ON u.id=m.user_id
+    WHERE m.restaurant_id=? AND u.principal_kind='human' ORDER BY m.created_at,u.id`).all(restaurantId);
+  return rows.map(({id,name,email,permission,eligible,last_requested}) => ({
+    id,name,email,permission,recoveryAvailable:Boolean(eligible),lastResetRequestedAt:last_requested
+  }));
+}
+
+export async function sendRestaurantPasswordReset({req,res,db,config,session,checkRate}, restaurantId, userId) {
+  const actor = requireRole(session,"admin");
+  exactObject(await readJson(req,config.bodyLimit),[]);
+  checkRate(req,`restaurant-password-reset:${actor.id}:${userId}`);
+  const result = withTransaction(db, () => {
+    const table = session.nativeAudience === "platform-admin" ? "native_platform_sessions" : "sessions";
+    const now = config.now().toISOString();
+    const admin = db.prepare(`SELECT 1 FROM ${table} s JOIN users u ON u.id=s.user_id
+      WHERE s.id=? AND s.user_id=? AND s.revoked_at IS NULL AND s.expires_at>? AND u.principal_kind='human' AND u.role='admin' AND u.account_enabled=1`).get(session.sessionId,actor.id,now);
+    if (!admin) throw new HttpError(403,"FORBIDDEN","Sign in as a system administrator.");
+    const user = db.prepare(`SELECT u.id,u.email FROM users u JOIN restaurant_memberships m ON m.user_id=u.id
+      WHERE u.id=? AND m.restaurant_id=? AND m.permission IN ('owner','staff') AND u.role='restaurant' AND ${localPasswordAccount}`).get(userId,restaurantId);
+    if (!user || businessInitialPasswordPending(db,user.id)) throw new HttpError(404,"NOT_FOUND","An eligible restaurant login was not found.");
+    const delivery = accountAccessEmailDelivery(config);
+    if (delivery==="unavailable") throw new HttpError(503,"RECOVERY_EMAIL_UNAVAILABLE","Password reset emails are currently unavailable.");
+    const last = db.prepare("SELECT created_at FROM account_access_tokens WHERE user_id=? AND purpose='password_reset' AND issued_email=? COLLATE NOCASE ORDER BY created_at DESC LIMIT 1").get(user.id,user.email);
+    if (last && Date.parse(now)-Date.parse(last.created_at)<60_000) throw new HttpError(429,"RESET_RECENTLY_REQUESTED","A reset link was requested recently. Wait a minute before sending another.");
+    const requestedAt=issue(db,config,user,"password_reset",RESET_MS);
+    db.prepare("INSERT INTO audit_events VALUES(?,?,?,?,?,?,?)").run(randomUUID(),actor.id,"restaurant",restaurantId,"restaurant_member_password_reset_requested",JSON.stringify({userId}),requestedAt);
+    return {delivery,requestedAt};
+  });
+  return sendJson(res,202,{data:result},{"Cache-Control":"private, no-store"});
+}
+
 export async function routeAccountAccess({ req, res, url, db, config, session, checkRate }) {
   if (req.method === "POST" && ["/api/auth/password/forgot", "/api/native/auth/forgot-password"].includes(url.pathname)) {
     const body = await readJson(req, config.bodyLimit); exactObject(body, ["email"]);
     const email = typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
     if (!validEmail(email)) throw new HttpError(400, "VALIDATION_ERROR", "Email is invalid");
-    checkRate(req, email); const user = db.prepare("SELECT id,email FROM users WHERE email=? AND account_enabled=1").get(email),delivery=accountAccessEmailDelivery(config);
+    checkRate(req, email); const user = db.prepare(`SELECT u.id,u.email FROM users u WHERE u.email=? AND ${localPasswordAccount}`).get(email),delivery=accountAccessEmailDelivery(config);
     // Delivery/configuration errors must never reveal whether an address exists.
     if(user&&!businessInitialPasswordPending(db,user.id)&&delivery!=="unavailable")try{withTransaction(db, () => issue(db, config, user, "password_reset", RESET_MS));}catch{}
     return sendJson(res, 202, { data: { accepted: true,delivery } });
@@ -82,8 +123,8 @@ export async function routeAccountAccess({ req, res, url, db, config, session, c
     const token = readToken(body); const password = typeof body.password === "string" ? body.password : "";
     if (password.length < VALIDATION.passwordMin || password.length > VALIDATION.passwordMax) throw new HttpError(400, "VALIDATION_ERROR", "Password is invalid");
     const passwordHash = await hashPassword(password); const now = config.now().toISOString();
-    withTransaction(db, () => {
-      const row = db.prepare("SELECT t.*,u.role,u.password_reset_required FROM account_access_tokens t JOIN users u ON u.id=t.user_id WHERE t.token_hash=? AND t.purpose='password_reset' AND t.consumed_at IS NULL AND t.expires_at>? AND u.account_enabled=1 AND u.email=t.issued_email COLLATE NOCASE").get(tokenHash(token), now);
+    const role=withTransaction(db, () => {
+      const row = db.prepare(`SELECT t.*,u.role,u.password_reset_required FROM account_access_tokens t JOIN users u ON u.id=t.user_id WHERE t.token_hash=? AND t.purpose='password_reset' AND t.consumed_at IS NULL AND t.expires_at>? AND ${localPasswordAccount} AND u.email=t.issued_email COLLATE NOCASE`).get(tokenHash(token), now);
       if (!row) throw new HttpError(400, "TOKEN_INVALID", "Token is invalid or expired");
       if(businessInitialPasswordPending(db,row.user_id))throw new HttpError(400,"TOKEN_INVALID","Token is invalid or expired");
       validateQuarantinedCustomerReset(row,password);
@@ -93,8 +134,10 @@ export async function routeAccountAccess({ req, res, url, db, config, session, c
       db.prepare("UPDATE account_access_tokens SET consumed_at=? WHERE user_id=? AND purpose='password_reset' AND consumed_at IS NULL").run(now, row.user_id);
       db.prepare("UPDATE sessions SET revoked_at=? WHERE user_id=? AND revoked_at IS NULL").run(now, row.user_id);
       revokeUserSessions(db, row.user_id, now);
+      return row.role;
     });
-    return sendJson(res, 200, { data: { passwordReset: true } });
+    const signInPath=role==="restaurant"?"/business/login":role==="admin"?"/business/admin/login":null;
+    return sendJson(res, 200, { data: { passwordReset: true,signInPath } });
   }
   if(req.method==="GET"&&["/api/auth/email-verification/status","/api/native/auth/email-verification/status"].includes(url.pathname)) {
     const user=requireUser(session);return sendJson(res,200,{data:customerEmailVerificationStatus(db,config,user.id)});

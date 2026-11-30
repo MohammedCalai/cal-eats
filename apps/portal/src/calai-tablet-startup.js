@@ -1,5 +1,5 @@
 const ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const CALAI_SIGN_IN = "https://calai.info/auth/login?workspace=calai";
+const CALAI_DASHBOARD = "https://calai.info/owner/dashboard?workspace=calai";
 const BOTH_DASHBOARD = "https://calai.info/owner/dashboard?workspace=both";
 export function ownerCombinedWorkspaceLink(business, workspace) {
   return business?.principalKind === "human" && business.ownerCombinedWorkspace === true &&
@@ -67,9 +67,8 @@ export async function openAssignedCalai({ assignment, request, isCurrent, signal
   if (confirmed?.selection !== assignment.selection || confirmed.tabletId !== assignment.tabletId || confirmed.revision !== assignment.revision) {
     throw Error("The tablet’s Calai setting could not be confirmed.");
   }
-  // The original site must authenticate its own browser. The tablet grant is
-  // never sent to the native domain and cannot verify an existing native cookie.
-  const destination = assignment.selection === "both" ? BOTH_DASHBOARD : CALAI_SIGN_IN;
+  // Calai's dashboard reuses its owner's session and handles sign-in when needed.
+  const destination = assignment.selection === "both" ? BOTH_DASHBOARD : CALAI_DASHBOARD;
   replace(`${destination}&tabletWorkspace=1#tablet=${assignment.businessId}.${assignment.tabletId}`);
   return true;
 }

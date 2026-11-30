@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import {includeArchivedRestaurants} from "./restaurant-catalogue.js";
-import { requireRole } from "./auth/authorization.js";
+import {restaurantPasswordRecovery,sendRestaurantPasswordReset} from "./account-access.js";
+import { requireRole, restaurantCapabilities } from "./auth/authorization.js";
 import { scopedAdminRestaurantSession } from "./auth/admin-restaurant-scope.js";
 import { HttpError, sendJson } from "./http.js";
 import { orderDto, restaurantDto, routeJourney } from "./journey.js";
@@ -44,6 +45,12 @@ export async function routeAdminRestaurantWorkspace(context) {
   if(!restaurant)throw missing();
   const tail=match[3]??"";
   if(match[2]==="workspace"){
+    const resetMember=tail.match(/^access-members\/([^/]+)\/password-reset$/);
+    if(resetMember && req.method==="POST")return sendRestaurantPasswordReset(context,restaurantId,resetMember[1]);
+    if(tail==="access-members" && req.method==="GET"){
+      const members=restaurantPasswordRecovery(db,restaurantId).map(member=>({...member,capabilities:restaurantCapabilities(db,{user:{id:member.id,role:"restaurant"}},restaurantId)}));
+      return sendJson(res,200,{data:members},{"Cache-Control":"private, no-store"});
+    }
     if(req.method!=="GET")throw new HttpError(405,"METHOD_NOT_ALLOWED","Method not allowed");
     if(!tail){
       const counts=db.prepare("SELECT COUNT(*) total,SUM(status IN ('placed','accepted','preparing','ready','out_for_delivery')) live,SUM(status='completed') completed FROM orders WHERE restaurant_id=?").get(restaurantId);

@@ -132,6 +132,9 @@ async function servePortal(req, res, pathname) {
     if (relative && !/^(login|owner|staff|admin|embedded)(\/|$)/.test(relative)) return false;
     resource = "index.html";
   } else if (!portalTypes.has(extension)) return false;
+  // The native host embeds only its own fallback document under the existing
+  // embedded CSP. Both entry points serve the same public offline shell.
+  if (relative === "embedded/offline-portal.html") resource = "offline-portal.html";
   const absolute = path.resolve(portalRoot, resource);
   if (!absolute.startsWith(portalRoot + path.sep)) return false;
   try {

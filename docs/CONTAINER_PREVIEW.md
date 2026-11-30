@@ -48,6 +48,8 @@ Railway evaluates these patterns from the repository root, even if a service has
 /railway.toml
 ```
 
+On 30 November 2026 the existing service also began watching `/apps/terminal-auth/src/**` and `/apps/terminal-auth/windows/**`. GitHub changes in either directory now trigger a Railway build of the downloadable tablet connection software. Installing an update on a registered Windows device is a separate device-management operation.
+
 The patterns cover the API, hosted customer web assets, compiled business/admin portal inputs, shared contracts, downloadable printer-bridge files, container operations and packaged backup/restore scripts. Root and workspace package manifests plus the shared lockfile remain watched because the Docker build installs npm workspaces. Changes to native app dependencies can therefore still legitimately trigger a backend build; native-only screen, asset or release-evidence edits should not.
 
 `docs/**` is already excluded from the Docker context by `.dockerignore` and is not read as published legal content. The approved runtime document bytes are under `apps/api/legal-documents/**`, loaded by the API and covered by `/apps/api/**`. Do not move a runtime document or other build dependency outside the watched paths without updating this policy in the same change. Dockerfile, ignore-file and infrastructure changes remain watched so packaging changes receive review.

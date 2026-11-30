@@ -75,7 +75,7 @@ test('only a paired tablet with an exact signed Calai-only assignment can launch
   }
 });
 
-test('successful launch checks the revision and opens the fixed original Calai sign-in without credentials', async () => {
+test('successful launch checks the revision and opens the native owner dashboard without sending credentials', async () => {
   const signal = new AbortController().signal, destinations = [];
   const assignment = calaiTabletAssignment(terminal, context, businessId);
   assert.equal(await openAssignedCalai({assignment, signal, isCurrent: () => true, replace: url => destinations.push(url),
@@ -85,7 +85,7 @@ test('successful launch checks the revision and opens the fixed original Calai s
       assert.deepEqual(JSON.parse(options.body), {state: 'confirm_calai_launch', configurationTabletId: tabletId, configurationRevision: 4});
       return {tabletConfiguration, destination: 'https://untrusted.example'};
     }}), true);
-  assert.deepEqual(destinations, [`https://calai.info/auth/login?workspace=calai&tabletWorkspace=1#tablet=${businessId}.${tabletId}`]);
+  assert.deepEqual(destinations, [`https://calai.info/owner/dashboard?workspace=calai&tabletWorkspace=1#tablet=${businessId}.${tabletId}`]);
 });
 
 test('changed scope, cancelled startup and mismatched or rejected checks do not launch', async () => {
