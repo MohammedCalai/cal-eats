@@ -38,6 +38,7 @@ import { StripeAdminReadiness } from "./StripePayments.jsx";
 import { connectLiveNotifications } from "../../web/live-notifications.js";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { NavLink, Navigate, Outlet, Route, Routes, useLocation, useNavigate, useSearchParams } from "react-router-dom";
+import {requestBusinessPasswordReset} from "./password-recovery.js";
 import { api, json, newKey, setBusinessApiPrincipal } from "./api.js";
 import { connectAutomaticTerminal, disconnectLocalTerminal, terminalStatus, terminalApi, recheckLoopbackPermission, clearTabletDiscoveryHint, subscribeTerminalStatus } from "./terminal-client.js";
 import {createBusinessBootstrap} from "./business-bootstrap.js";
@@ -142,7 +143,6 @@ function App() {
   if (session.loading) return <PageState text="Opening business platform…" />;
   return <SessionContext.Provider value={{ ...session, tabletWindow, refresh, setSession, suspendAutomaticSignIn, automaticStartupAllowed, connectTablet, recheckTablet, observeManagedSetup, automaticSignInSuspended:bootstrap.current.isSuspended(), embedded:embedded.current, hostedMessageSound:hostedMessageSound.current }}><EmbeddedSessionBridge enabled={embedded.current} user={session.user}/><Routes>
     <Route path="/login" element={<Login />} />
-    <Route path="/login/forgot-password" element={<PasswordRecovery/>} />
     <Route path="/embedded" element={<Navigate to="/owner/connections" replace/>}/>
     <Route path="/admin/login" element={<PlatformAdminLogin user={session.user} onSignedIn={()=>refresh({afterSignIn:true})}/>} />
     <Route element={<RequireSession />}>
@@ -225,7 +225,7 @@ function RequireEatsAccount() {
 function PasswordRecovery() {
   const location=useLocation();
   const from=new URLSearchParams(location.search).get("from");
-  const back=from==="admin"?"/admin/login":from==="owner"?"/login?as=owner":"/login";
+  const back=from==="admin"?"/admin/login":from==="owner"?"/login?as=owner":"/login?as=person";
   const [busy,setBusy]=useState(false),[delivery,setDelivery]=useState(""),[error,setError]=useState("");
   const sending=useRef(false);
   async function submit(event){
@@ -234,7 +234,7 @@ function PasswordRecovery() {
     const email=new FormData(event.currentTarget).get("email");
     sending.current=true;setBusy(true);setError("");
     try{
-      const result=await api("/api/auth/password/forgot",{...json("POST",{email}),humanSession:true});
+      const result=await requestBusinessPasswordReset(email);
       if(result.delivery==="unavailable")setError("We can't send reset emails right now. Please try again later.");
       else setDelivery(result.delivery);
     }catch(problem){setError(problem.message);}finally{sending.current=false;setBusy(false);}
@@ -251,10 +251,11 @@ function PasswordRecovery() {
 function Login() {
   const { user, principalKind, refresh, embedded } = React.useContext(SessionContext), navigate=useNavigate(),location=useLocation();
   const [mode,setMode]=useState(embedded?"calai":"cal-eats"),[error,setError]=useState(""),[busy,setBusy]=useState(false),formRef=useRef(null),inFlight=useRef(false);
-  const ownerSignIn = new URLSearchParams(location.search).get("as") === "owner";
-  const calaiSignIn = !ownerSignIn && mode === "calai";
+  const as = new URLSearchParams(location.search).get("as");
+  const ownerSignIn = as === "owner", personalSignIn = ownerSignIn || as === "person";
+  const calaiSignIn = !personalSignIn && mode === "calai";
   const returnTo = location.state?.returnTo;
-  if(user&&(!ownerSignIn||principalKind!=="terminal"))return BUSINESS_ROLES.has(user.role)?<Navigate to={businessReturnPath(returnTo,user.role)} replace/>:<BusinessAccessUnavailable/>;
+  if(user&&as!=="person"&&(!ownerSignIn||principalKind!=="terminal"))return BUSINESS_ROLES.has(user.role)?<Navigate to={businessReturnPath(returnTo,user.role)} replace/>:<BusinessAccessUnavailable/>;
   function choose(next){if(inFlight.current)return;formRef.current?.reset();setError("");setMode(next);}
   async function submit(event){
     event.preventDefault();if(inFlight.current)return;const form=event.currentTarget,fields=new FormData(form),endpoint=calaiSignIn?"/api/business/auth/calai/login":"/api/auth/login";
@@ -279,7 +280,7 @@ function Login() {
       {!calaiSignIn&&<NavLink to={ownerSignIn?"/login/forgot-password?from=owner":"/login/forgot-password"}>Forgot password?</NavLink>}
       <button className="primary" disabled={busy}>{busy?"Signing in…":calaiSignIn?"Verify Calai account":"Sign in"}</button>
     </form>
-    {ownerSignIn ? <p><NavLink to={user?businessReturnPath(returnTo,user.role):"/login"}>{user?"Back to the tablet workspace":"Back to business sign-in"}</NavLink></p> : <>
+    {personalSignIn ? <p><NavLink to={user?businessReturnPath(returnTo,user.role):"/login"}>{user?"Back to the tablet workspace":"Back to business sign-in"}</NavLink></p> : <>
       <p><button className="quiet" type="button" disabled={busy} onClick={()=>choose(calaiSignIn?"cal-eats":"calai")}>{calaiSignIn?"Use a Cal-Eats account instead":"Use your existing Calai business account"}</button></p>
       <p>New to Cal-Eats? <a href="/order/?view=register-restaurant">List your restaurant</a></p>
       <p className="fine">Payment availability, bank payouts and printer connections are shown in your workspace.</p>
@@ -829,4 +830,8 @@ async function imageBody(file){
   const dataBase64=await new Promise((resolve,reject)=>{const reader=new FileReader();reader.onload=()=>resolve(String(reader.result).split(",")[1]);reader.onerror=()=>reject(new Error("Could not read image."));reader.readAsDataURL(blob)});
   return{mimeType:"image/jpeg",dataBase64};
 }
-export default App;
+export default function BusinessEntry() {
+  const {pathname}=useLocation();
+  // Public recovery must stay usable while the terminal session connects or renews.
+  return /^\/login\/forgot-password\/?$/.test(pathname)?<PasswordRecovery/>:<App/>;
+}

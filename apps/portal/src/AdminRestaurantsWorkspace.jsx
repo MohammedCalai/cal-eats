@@ -1,6 +1,7 @@
 import React,{useCallback,useEffect,useMemo,useRef,useState} from "react";
 import {Link,useSearchParams} from "react-router-dom";
 import {api,json} from "./api.js";
+import {requestMemberPasswordReset} from "./password-recovery.js";
 import {pounds,shortDate} from "./model.js";
 import {orderCustomerName,orderDeliveryAddress,orderStatusText} from "./order-presentation.js";
 import MenuWorkspace from "./MenuWorkspace.jsx";
@@ -18,7 +19,7 @@ import {AdminRestaurantProducts} from "./UnifiedBusiness.jsx";
 const items=value=>Array.isArray(value)?value:value?.items||[];
 function useResource(path){
   const [state,setState]=useState({path,loading:Boolean(path),value:null,error:""}),serial=useRef(0);
-  const reload=useCallback(async()=>{if(!path)return;const ticket=++serial.current;setState(old=>({...old,path,loading:true,error:""}));try{const value=await api(path);if(ticket===serial.current)setState({path,loading:false,value,error:""});}catch(error){if(ticket===serial.current)setState(old=>({...old,path,loading:false,error:error.message}));}},[path]);
+  const reload=useCallback(async()=>{if(!path)return;const ticket=++serial.current;setState(old=>({...old,path,loading:true,error:""}));try{const value=await api(path,{humanSession:true});if(ticket===serial.current)setState({path,loading:false,value,error:""});}catch(error){if(ticket===serial.current)setState(old=>({...old,path,loading:false,error:error.message}));}},[path]);
   useEffect(()=>{setState({path,loading:Boolean(path),value:null,error:""});void reload();return()=>{serial.current++;};},[reload]);return {...(state.path===path?state:{path,loading:Boolean(path),value:null,error:""}),reload};
 }
 function useDebounced(value){const [result,setResult]=useState(value);useEffect(()=>{const timer=setTimeout(()=>setResult(value),200);return()=>clearTimeout(timer);},[value]);return result;}
@@ -95,7 +96,7 @@ function MemberPasswordReset({restaurantId,member,onSaved}){
     if(pending.current)return;
     pending.current=true;setBusy(true);setError("");setNotice("");
     try{
-      const result=await api(`/api/admin/restaurants/${restaurantId}/workspace/access-members/${member.id}/password-reset`,json("POST",{}));
+      const result=await requestMemberPasswordReset(restaurantId,member.id);
       setNotice(result.delivery==="local_simulation"?"Reset message recorded locally.":`Reset email queued for ${destination}.`);
       await onSaved();
     }catch(problem){setError(problem.message);}finally{pending.current=false;setBusy(false);}
