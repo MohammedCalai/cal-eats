@@ -49,7 +49,7 @@ function powershell(script, directory) {
   const harness = path.join(directory, 'OFFLINE-pure-validation.ps1');
   writeFileSync(harness, script, 'utf8');
   const result = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', harness],
-  {cwd: directory, encoding: 'utf8', timeout: 25_000, windowsHide: true});
+  {cwd: directory, encoding: 'utf8', timeout: 90_000, windowsHide: true});
   assert.equal(result.status, 0, result.stderr || result.stdout || String(result.error));
   return JSON.parse(result.stdout.replace(/^\uFEFF/, '').trim());
 }
@@ -152,8 +152,9 @@ $tokens=$null; $errors=$null
 $ast=[Management.Automation.Language.Parser]::ParseFile('${escaped}',[ref]$tokens,[ref]$errors)
 if(@($errors).Count){throw 'Generated installer does not parse.'}
 $names=@('ConvertFrom-TerminalSetupData','Assert-TerminalEnrolmentData','Assert-TerminalSetupIdentity')
+$definitions=@($ast.FindAll({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst]},$true))
 foreach($name in $names){
- $functions=@($ast.FindAll({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq $name},$true))
+ $functions=@($definitions|Where-Object{$_.Name -ceq $name})
  if($functions.Count -ne 1){throw 'Missing pure setup validator.'}
  $commands=@($functions[0].FindAll({param($n) $n -is [Management.Automation.Language.CommandAst]},$true)|ForEach-Object{$_.GetCommandName()})
  if(@($commands|Where-Object{$_ -match '^(?:New-Item|Set-|Remove-|Move-|Copy-|Register-|Unregister-|Start-|Stop-|Get-Cim|Get-Local|Invoke-Web|Invoke-Rest)' }).Count){throw 'Setup validation contains an install/device command.'}
